@@ -1,136 +1,99 @@
-from fastapi import FastAPI, HTTPException, status
-from pydantic import BaseModel, Field
-from typing import List, Optional
+from fastapi import FastAPI, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+from db import Base, engine, get_db
+from repository import CommentRepository
+from models import CommentStatus, Comment as CommentModel
+from pydantic import BaseModel
+from typing import Optional, List
 from datetime import datetime
-from enum import Enum
 
 app = FastAPI(title="Comments API", version="1.0.0")
 
-# ---------------------------------------------------------
-# Attach in-memory DB to app.state
-# ---------------------------------------------------------
-app.state.comments_db: List = []
-app.state.comment_counter: int = 0
+# Create tables
+Base.metadata.create_all(bind=engine)
 
-# Enums
-class CommentStatus(str, Enum):
-    ACTIVE = "active"
-    DELETED = "deleted"
-    FLAGGED = "flagged"
-
-# Pydantic Models
+# Pydantic models
 class CommentCreate(BaseModel):
-    author: str = Field(..., min_length=1, max_length=100)
-    content: str = Field(..., min_length=1, max_length=1000)
-    post_id: Optional[int] = Field(default=None)
-    email: Optional[str] = Field(default=None)
-
-class Comment(CommentCreate):
-    id: int
-    created_at: datetime
-    updated_at: datetime
-    status: CommentStatus = CommentStatus.ACTIVE
-    likes: int = 0
+    author: str
+    content: str
+    post_id: Optional[int] = None
+    email: Optional[str] = None
 
 class CommentUpdate(BaseModel):
-    content: Optional[str] = Field(None, min_length=1, max_length=1000)
+    content: Optional[str] = None
     status: Optional[CommentStatus] = None
 
-# ---------------------------------------------------------
+class CommentOut(BaseModel):
+    id: int
+    author: str
+    content: str
+    post_id: Optional[int]
+    email: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+    status: CommentStatus
+    likes: int
+
+    class Config:
+        orm_mode = True
+
 # Endpoints
-# ---------------------------------------------------------
 @app.get("/", tags=["Root"])
 def root():
-    return {
-        "message": "Welcome to the Comments API",
-        "version": "1.0.0",
-        "endpoints": {
-            "create_comment": "POST /comments",
-            "get_comments": "GET /comments",
-            "get_comment": "GET /comments/{comment_id}",
-            "update_comment": "PUT /comments/{comment_id}",
-            "delete_comment": "DELETE /comments/{comment_id}",
-            "like_comment": "POST /comments/{comment_id}/like"
-        }
-    }
+    return {"message": "Welcome to the Comments API", "version": "1.0.0"}
 
-@app.post("/comments", response_model=Comment, status_code=status.HTTP_201_CREATED, tags=["Comments"])
-def create_comment(comment: CommentCreate):
-    app.state.comment_counter += 1
-    new_comment = Comment(
-        id=app.state.comment_counter,
-        author=comment.author,
-        content=comment.content,
-        post_id=comment.post_id,
-        email=comment.email,
-        created_at=datetime.now(),
-        updated_at=datetime.now(),
-        status=CommentStatus.ACTIVE,
-        likes=0
-    )
-    app.state.comments_db.append(new_comment)
-    return new_comment
+@app.post("/comments", response_model=CommentOut, status_code=status.HTTP_201_CREATED)
+def create_comment(comment: CommentCreate, db: Session = Depends(get_db)):
+    repo = CommentRepository(db)
+    return repo.create(**comment.dict())
 
-@app.get("/comments", response_model=List[Comment], tags=["Comments"])
-def get_comments(
-    post_id: Optional[int] = None,
-    status_filter: Optional[CommentStatus] = None,
-    limit: int = 100,
-    skip: int = 0
-):
-    filtered = app.state.comments_db
-    if post_id is not None:
-        filtered = [c for c in filtered if c.post_id == post_id]
-    if status_filter is not None:
-        filtered = [c for c in filtered if c.status == status_filter]
-    return filtered[skip: skip + limit]
-
-@app.get("/comments/{comment_id}", response_model=Comment, tags=["Comments"])
-def get_comment(comment_id: int):
-    comment = next((c for c in app.state.comments_db if c.id == comment_id), None)
+@app.get("/comments/{comment_id}", response_model=CommentOut)
+def get_comment(comment_id: int, db: Session = Depends(get_db)):
+    repo = CommentRepository(db)
+    comment = repo.get_by_id(comment_id)
     if not comment:
-        raise HTTPException(status_code=404, detail=f"Comment {comment_id} not found")
+        raise HTTPException(status_code=404, detail="Comment not found")
     return comment
 
-@app.put("/comments/{comment_id}", response_model=Comment, tags=["Comments"])
-def update_comment(comment_id: int, comment_update: CommentUpdate):
-    comment = next((c for c in app.state.comments_db if c.id == comment_id), None)
+@app.get("/comments", response_model=List[CommentOut])
+def get_comments(post_id: Optional[int] = None, status_filter: Optional[CommentStatus] = None,
+                 skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+    repo = CommentRepository(db)
+    return repo.get_all(post_id, status_filter, skip, limit)
+
+@app.put("/comments/{comment_id}", response_model=CommentOut)
+def update_comment(comment_id: int, update: CommentUpdate, db: Session = Depends(get_db)):
+    repo = CommentRepository(db)
+    comment = repo.update(comment_id, update.content, update.status)
     if not comment:
-        raise HTTPException(status_code=404, detail=f"Comment {comment_id} not found")
-    if comment_update.content is not None:
-        comment.content = comment_update.content
-    if comment_update.status is not None:
-        comment.status = comment_update.status
-    comment.updated_at = datetime.now()
+        raise HTTPException(status_code=404, detail="Comment not found")
     return comment
 
-@app.delete("/comments/{comment_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["Comments"])
-def delete_comment(comment_id: int):
-    comment = next((c for c in app.state.comments_db if c.id == comment_id), None)
-    if not comment:
-        raise HTTPException(status_code=404, detail=f"Comment {comment_id} not found")
-    app.state.comments_db = [c for c in app.state.comments_db if c.id != comment_id]
+@app.delete("/comments/{comment_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_comment(comment_id: int, db: Session = Depends(get_db)):
+    repo = CommentRepository(db)
+    if not repo.delete(comment_id):
+        raise HTTPException(status_code=404, detail="Comment not found")
     return None
 
-@app.post("/comments/{comment_id}/like", response_model=Comment, tags=["Comments"])
-def like_comment(comment_id: int):
-    comment = next((c for c in app.state.comments_db if c.id == comment_id), None)
+@app.post("/comments/{comment_id}/like", response_model=CommentOut)
+def like_comment(comment_id: int, db: Session = Depends(get_db)):
+    repo = CommentRepository(db)
+    comment = repo.like(comment_id)
     if not comment:
-        raise HTTPException(status_code=404, detail=f"Comment {comment_id} not found")
-    comment.likes += 1
+        raise HTTPException(status_code=404, detail="Comment not found")
     return comment
 
-@app.get("/stats", tags=["Statistics"])
-def get_stats():
-    total = len(app.state.comments_db)
-    active = sum(1 for c in app.state.comments_db if c.status == CommentStatus.ACTIVE)
-    return {
-        "total_comments": total,
-        "active_comments": active,
-        "deleted_comments": total - active,
-        "total_likes": sum(c.likes for c in app.state.comments_db)
-    }
+@app.get("/stats")
+def get_stats(db: Session = Depends(get_db)):
+    repo = CommentRepository(db)
+    all_comments = repo.get_all()
+    total = len(all_comments)
+    active = sum(1 for c in all_comments if c.status == CommentStatus.ACTIVE)
+    total_likes = sum(c.likes for c in all_comments)
+    return {"total_comments": total, "active_comments": active,
+            "deleted_comments": total - active, "total_likes": total_likes}
 
-@app.get("/health", tags=["Health"])
+@app.get("/health")
 def health_check():
     return {"status": "healthy"}

@@ -1,26 +1,51 @@
-import sys
-import os
+import tempfile
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from db import Base, get_db
+from main import app
 
-# Add project root to PYTHONPATH
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, ROOT)
+# Create a temporary SQLite file for tests
+tmp_db_file = tempfile.NamedTemporaryFile(suffix=".db")
+SQLALCHEMY_TEST_DATABASE_URL = f"sqlite:///{tmp_db_file.name}"
 
-from main import app, CommentStatus
+engine = create_engine(
+    SQLALCHEMY_TEST_DATABASE_URL, connect_args={"check_same_thread": False}
+)
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
+# Override FastAPI dependency
+def override_get_db():
+    db = TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+app.dependency_overrides[get_db] = override_get_db
 client = TestClient(app)
 
 @pytest.fixture(autouse=True)
 def reset_db():
-    app.state.comments_db.clear()
-    app.state.comment_counter = 0
+    # Drop all tables and recreate before each test
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
     yield
+    
+@pytest.fixture(autouse=True, scope="module")
+def setup_database():
+    # Create tables once
+    Base.metadata.create_all(bind=engine)
+    yield
+    Base.metadata.drop_all(bind=engine)
+    tmp_db_file.close()  # Clean up temporary DB file
+
 
 def test_root():
     res = client.get("/")
     assert res.status_code == 200
-    assert "create_comment" in res.json()["endpoints"]
+    assert "Welcome to the Comments API" in res.json()["message"]
 
 def test_create_comment():
     payload = {"author": "John", "content": "Hello", "post_id": 1}
@@ -56,18 +81,27 @@ def test_delete_comment():
     assert res2.status_code == 404
 
 def test_like_comment():
-    client.post("/comments", json={"author": "John", "content": "like me"})
-    res = client.post("/comments/1/like")
-    assert res.status_code == 200
-    assert res.json()["likes"] == 1
+    res_create = client.post("/comments", json={"author": "John", "content": "like me"})
+    assert res_create.status_code == 201  # <-- must succeed
+
+    comment_id = res_create.json()["id"]
+
+    res_like = client.post(f"/comments/{comment_id}/like")
+    assert res_like.status_code == 200
+    assert res_like.json()["likes"] == 1
 
 def test_stats():
-    client.post("/comments", json={"author": "A", "content": "First"})
-    client.post("/comments", json={"author": "B", "content": "Second"})
-    client.post("/comments/1/like")
-    client.post("/comments/1/like")
-    res = client.get("/stats")
-    data = res.json()
+    res1 = client.post("/comments", json={"author": "A", "content": "First"})
+    id1 = res1.json()["id"]
+
+    res2 = client.post("/comments", json={"author": "B", "content": "Second"})
+    id2 = res2.json()["id"]
+
+    client.post(f"/comments/{id1}/like")
+    client.post(f"/comments/{id1}/like")
+
+    res_stats = client.get("/stats")
+    data = res_stats.json()
     assert data["total_comments"] == 2
     assert data["active_comments"] == 2
     assert data["total_likes"] == 2
